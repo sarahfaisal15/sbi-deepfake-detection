@@ -1,0 +1,31 @@
+# ---- Data: never commit (dataset licences forbid sharing it) ----
+*.mp4
+*.zip
+*.npy
+FFpp/
+Celeb-DF-v2/
+breakdown/manual_audit_sheet.csv
+
+# Images are ignored everywhere, except figures in results/ and docs/
+*.png
+!results/**/*.png
+!docs/**/*.png
+
+# ---- Model files and big weights ----
+*.pth
+*.pt
+*.dat
+
+# ---- Private files: never commit ----
+download.py
+kaggle.json
+
+# ---- Python and Jupyter clutter ----
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Notebooks belong in notebooks/, not the top folder
+/*.ipynb
