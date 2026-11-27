@@ -292,8 +292,8 @@ This is a **simplified re-implementation**. Compare it with the official SBI cod
 | Test faces (1,078 videos, 34,401 faces) + official splits | ✅ Done |
 | SBI blending function | ✅ Done, visually verified |
 | Progress presentation | ✅ Drafted |
-| Training pipeline (dataset loader, model, loop, checkpoints) | ⬜ **Next** |
-| EfficientNet-B4 SBI training + Celeb-DF evaluation | ⬜ |
+| Training pipeline (dataset loader, model, loop, checkpoints) | ✅ Written: `src/dataset.py`, `src/models.py`, `src/train.py`, `notebooks/04_sbi_train.ipynb` (tested on dummy data, not yet run on Kaggle) |
+| EfficientNet-B4 SBI training + Celeb-DF evaluation | ⬜ **Next**: import `04_sbi_train.ipynb` into Kaggle as `SBI-Train`, run the speed test, then commit |
 | Evaluation script (frame → video AUC; per method; per dataset) | ⬜ |
 | Other backbones: XceptionNet, ResNet-50, MesoNet, ViT | ⬜ |
 | Loss-curve comparison + rationale | ⬜ |
@@ -308,6 +308,13 @@ This is a **simplified re-implementation**. Compare it with the official SBI cod
 ## 10. What is left, in detail
 
 ### 10.1 Training notebook (`SBI-Train`), the next step
+
+> **Status (21 Nov 2026):** built as `notebooks/04_sbi_train.ipynb` using `src/`. Settings were checked against the official code
+> (`src/train_sbi.py`, `src/model.py`, `configs/sbi/base.json`): batch 32 = 16 real + 16 fake, 8 frames per video, SAM (rho 0.05) with SGD
+> lr 0.001 momentum 0.9 and no weight decay, cross-entropy, 100 epochs with linear lr decay over the last 25%, input 380, seed 5.
+> Our additions: fp16 mixed precision, both T4 GPUs (DataParallel), a 20-step speed test that picks the number of epochs that fit in 11 h,
+> and a time guard. Outputs go to `/kaggle/working/sbi_efficientnet/` (`log.csv`, `steps.csv`, `best.pth`, `last.pth`, `config.json`).
+> `dataset.FaceDataset` crops test faces exactly like validation, for the evaluation step.
 1. Create a new Kaggle notebook. Add inputs **AI-Project** and **Test-Faces**. Set **Accelerator → GPU** (T4 ×2 or P100). Turn internet on (needed for pretrained weights from timm / Hugging Face).
 2. **Dataset class:**
    - Use the train-split video ids from `splits/train.json` (720 videos) to list `faces/original/<id>/*.png`.

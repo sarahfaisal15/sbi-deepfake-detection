@@ -46,9 +46,9 @@ notebooks/        Kaggle notebooks, downloaded as .ipynb
 src/
   faces.py        find the face in video frames, crop it, save landmarks
   sbi.py          self_blend(): makes an SBI fake from a real face
-  dataset.py      training / validation datasets   (to do)
-  models.py       the 5 backbones + MesoNet         (to do)
-  train.py        training loop                     (to do)
+  dataset.py      training / validation / test datasets
+  models.py       the 5 backbones (MesoNet from scratch)
+  train.py        SBI training loop (SAM, speed test, checkpoints)
   evaluate.py     frame scores -> video AUC         (to do)
 scripts/          small helper scripts (e.g. dataset_breakdown.py)
 results/          small CSVs, loss curves and figures (no data)
