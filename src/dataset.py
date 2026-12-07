@@ -23,8 +23,8 @@ Differences from the official code (mention these in the report):
   - The official code blends on a large crop of the full frame and does the final crop
     with a RetinaFace box. We blend on our saved crop (50% margin, from AI-Project) and do
     the final crop with the box around the 81 landmarks.
-  - Our self_blend is the simplified version in sbi.py (no elastic deformation of the mask,
-    no albumentations).
+  - Our self_blend (sbi.py, version 2 since 29 Nov) follows the official steps with OpenCV /
+    NumPy instead of albumentations. Version 1 (the first SBI-Train runs) was simpler.
   - The official HueSaturationValue step uses limits of +-0.3 on a 0-255 scale, which does
     almost nothing, so we leave it out.
 """
@@ -234,8 +234,16 @@ class FaceDataset(Dataset):
 
 
 def pair_batch(batch, device):
-    """Turn a batch of (real, fake) pairs into images x and labels y (0 = real, 1 = fake)."""
+    """Turn a batch of (real, fake) pairs into images x and labels y (0 = real, 1 = fake).
+
+    The images are INTERLEAVED (real, fake, real, fake, ...), not "all reals then all fakes".
+    With 2 GPUs, DataParallel gives the first half of the batch to GPU 0 and the second half
+    to GPU 1. If the halves were "all real" and "all fake", each GPU's batch-norm layers would
+    see only one class, and the model could tell real from fake just from the batch
+    statistics (a shortcut that does not work at test time). Interleaving gives every GPU
+    an equal mix of real and fake.
+    """
     real, fake = batch
-    x = torch.cat([real, fake], 0).to(device, non_blocking=True)
-    y = torch.cat([torch.zeros(len(real)), torch.ones(len(fake))]).long().to(device, non_blocking=True)
+    x = torch.stack([real, fake], 1).flatten(0, 1).to(device, non_blocking=True)
+    y = torch.tensor([0, 1] * len(real)).long().to(device, non_blocking=True)
     return x, y

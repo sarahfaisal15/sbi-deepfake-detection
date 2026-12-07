@@ -27,6 +27,8 @@ Usage (in the Kaggle notebook):
 """
 import copy
 import csv
+import ctypes
+import gc
 import json
 import math
 import os
@@ -54,6 +56,9 @@ DEFAULT_CFG = dict(
     lr=0.001,
     momentum=0.9,
     rho=0.05,                 # SAM neighbourhood size
+    optimizer="sgd",          # "sgd" (official SBI) or "adamw" (the usual choice for ViT)
+    weight_decay=0.0,         # only used by adamw (0.05 is usual for ViT)
+    clip_grad=None,           # e.g. 1.0: clip the gradient norm (stops early loss spikes in ViT)
     n_frames=8,               # faces per video per epoch (we saved up to 32)
     workers=4,                # Kaggle has 4 CPU cores
     amp=True,                 # mixed precision (fp16) on the GPU
@@ -65,6 +70,7 @@ DEFAULT_CFG = dict(
     split_dir=None,           # None = find splits/ in /kaggle/input
     resume=None,              # path to a last.pth to continue from
     max_videos=None,          # e.g. 20 for a quick test; None = all 720 / 140
+    min_free_gb=3.0,          # stop safely (after saving) if free RAM drops below this
 )
 
 
@@ -176,11 +182,50 @@ def linear_decay(n_epochs):
     return lambda e: 1.0 if e <= start else max(0.0, 1 - (e - start) / max(1, n_epochs - start))
 
 
+def ram_info():
+    """(GB used by this process and its workers, GB of RAM still free on the machine)."""
+    try:
+        import psutil
+        me = psutil.Process()
+        used = me.memory_info().rss + sum(c.memory_info().rss for c in me.children(recursive=True))
+        return used / 1e9, psutil.virtual_memory().available / 1e9
+    except Exception:
+        return float("nan"), float("nan")
+
+
+def free_memory():
+    """Give unused memory back to the system (Python, PyTorch and the C allocator)."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+# Bump this when a bug fix makes older checkpoints unusable.
+# 2 = real/fake images interleaved in each batch (fixes the 2-GPU batch-norm shortcut).
+CODE_VERSION = 3   # 3 = SBI fakes v2 (29 Nov, official-style blending); 2 = 2-GPU fix (27 Nov)
+
+
+def find_checkpoint(model):
+    """Look for a last.pth from an earlier run of this model among the Kaggle inputs.
+    Checkpoints made with older, buggy code are ignored."""
+    import glob
+    for path in sorted(glob.glob(f"/kaggle/input/**/sbi_{model}/last.pth", recursive=True)):
+        ck = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        if ck.get("code_version", 1) >= CODE_VERSION:
+            return path
+        print(f"Ignoring {path}: it was made with older code (before the 29 Nov SBI update), so we start fresh.")
+    return None
 
 
 def _hms(seconds):
@@ -224,15 +269,21 @@ class Trainer:
         self.n_gpus = torch.cuda.device_count() if self.device.type == "cuda" else 0
         self.model = nn.DataParallel(net) if (cfg["multi_gpu"] and self.n_gpus > 1) else net
         self.params = [p for p in net.parameters() if p.requires_grad]
-        self.opt = SAM(self.params, torch.optim.SGD, rho=cfg["rho"], lr=cfg["lr"],
-                       momentum=cfg["momentum"])
+        if cfg.get("optimizer", "sgd") == "adamw":
+            self.opt = SAM(self.params, torch.optim.AdamW, rho=cfg["rho"], lr=cfg["lr"],
+                           weight_decay=cfg.get("weight_decay", 0.0))
+        else:
+            self.opt = SAM(self.params, torch.optim.SGD, rho=cfg["rho"], lr=cfg["lr"],
+                           momentum=cfg["momentum"])
         self.sched = torch.optim.lr_scheduler.LambdaLR(self.opt.base_optimizer,
-                                                       linear_decay(cfg["epochs"]))
+                                                       linear_decay(cfg["epochs"] or 100))
         self.scaler = LossScaler(self.use_amp)
         self.criterion = nn.CrossEntropyLoss()
         self.start_epoch, self.best = 0, dict(auc=-1.0, loss=float("inf"), epoch=None)
         if cfg["resume"]:
             self._load(cfg["resume"])
+        elif not cfg["epochs"]:
+            self.set_epochs(100)
 
         print(f"Model: {cfg['model']} ({M.count_params(net):.2f} M parameters), input {self.size}x{self.size}")
         print(f"Device: {self.device}, GPUs used: {self.n_gpus if self.model is not net else int(self.n_gpus > 0)}, "
@@ -244,7 +295,9 @@ class Trainer:
         """(Re)create the data loaders. Fresh worker processes are started every epoch
         (persistent workers could be left broken after an interrupted cell)."""
         self.cfg["workers"] = workers
-        common = dict(num_workers=workers, pin_memory=self.device.type == "cuda",
+        # pin_memory is off: it keeps extra page-locked RAM, and data loading is not the
+        # bottleneck here (about 1% of each step).
+        common = dict(num_workers=workers, pin_memory=False,
                       prefetch_factor=2 if workers > 0 else None)
         self.train_loader = DataLoader(self.train_set, batch_size=self.cfg["batch_pairs"],
                                        shuffle=True, drop_last=True, **common)
@@ -270,7 +323,10 @@ class Trainer:
         self.opt.zero_grad(set_to_none=True)
         self.scaler.scale(loss).backward()
         ok = self.scaler.unscale_and_check(self.params)
+        clip = self.cfg.get("clip_grad")
         if ok:
+            if clip:
+                torch.nn.utils.clip_grad_norm_(self.params, clip)
             self.opt.first_step(zero_grad=True)
             with self._autocast():
                 out2 = self.model(x)
@@ -278,6 +334,8 @@ class Trainer:
             self.scaler.scale(loss2).backward()
             ok = self.scaler.unscale_and_check(self.params)
             if ok:
+                if clip:
+                    torch.nn.utils.clip_grad_norm_(self.params, clip)
                 self.opt.second_step(zero_grad=True)
             else:
                 self.opt.undo_first_step()
@@ -368,6 +426,8 @@ class Trainer:
         self.net.load_state_dict(backup_net)
         self.opt.load_state_dict(backup_opt)
         self.scaler.load_state_dict(backup_scaler)
+        del backup_net, backup_opt
+        free_memory()
 
         sec_step = t_total / n_steps
         epoch_s = sec_step * len(self.train_loader) + val_per_batch * len(self.val_loader)
@@ -393,6 +453,7 @@ class Trainer:
     # ---- saving and loading ---------------------------------------------------------------
     def _save(self, path, epoch, full):
         state = dict(model=self.net.state_dict(), epoch=epoch, cfg=self.cfg, best=self.best,
+                     code_version=CODE_VERSION,
                      size=self.size, mean=self.mean, std=self.std)
         if full:
             state.update(optimizer=self.opt.state_dict(), sched=self.sched.state_dict(),
@@ -408,13 +469,52 @@ class Trainer:
             self.sched.load_state_dict(ck["sched"])
             self.scaler.load_state_dict(ck["scaler"])
         self.start_epoch, self.best = ck["epoch"] + 1, ck["best"]
-        # Recompute the learning rate in case the number of epochs changed.
-        for g, base in zip(self.opt.param_groups, self.sched.base_lrs):
-            g["lr"] = base * self.sched.lr_lambdas[0](self.sched.last_epoch)
-        print(f"Resumed from {path}: continuing at epoch {self.start_epoch + 1}")
+        # Keep the old run's number of epochs unless a new number was given.
+        self.set_epochs(self.cfg["epochs"] or ck["cfg"]["epochs"])
+        # Carry over the old run's log files, so the loss curves continue.
+        old_dir, out = os.path.dirname(os.path.abspath(path)), self.cfg["out_dir"]
+        for name in ("log.csv", "steps.csv", "ram.csv"):
+            src, dst = os.path.join(old_dir, name), os.path.join(out, name)
+            if os.path.exists(src) and os.path.abspath(src) != os.path.abspath(dst):
+                with open(src) as f:
+                    rows = list(csv.reader(f))
+                # keep the header and the rows of finished epochs only
+                rows = [rows[0]] + [r for r in rows[1:] if r and int(r[0]) <= self.start_epoch]
+                with open(dst, "w", newline="") as f:
+                    csv.writer(f).writerows(rows)
+        # Keep the old best model too, in case no later epoch beats it.
+        src, dst = os.path.join(old_dir, "best.pth"), os.path.join(out, "best.pth")
+        if os.path.exists(src) and os.path.abspath(src) != os.path.abspath(dst):
+            import shutil
+            shutil.copyfile(src, dst)
+        print(f"Resumed from {path}: epoch {self.start_epoch} of {self.cfg['epochs']} was finished, "
+              f"continuing at epoch {self.start_epoch + 1}. Best val AUC so far: {self.best['auc']:.4f}")
 
     # ---- the full training run --------------------------------------------------------------
-    def fit(self, print_every=50):
+    def _train_epoch(self, epoch, n_epochs, n_steps, steps_path, print_every, t_start):
+        sum_loss = sum_acc = 0.0
+        skipped = 0
+        for step, batch in enumerate(self.train_loader):
+            x, y = D.pair_batch(batch, self.device)
+            logits, loss, ok = self.train_step(x, y)
+            skipped += not ok
+            loss_v = loss.item()
+            acc_v = (logits.argmax(1) == y).float().mean().item()
+            sum_loss += loss_v
+            sum_acc += acc_v
+            if step % 20 == 0:
+                with open(steps_path, "a", newline="") as f:
+                    csv.writer(f).writerow([epoch + 1, step, epoch * n_steps + step,
+                                            round(loss_v, 5), round(acc_v, 4)])
+            if step % print_every == 0:
+                print(f"epoch {epoch + 1}/{n_epochs} step {step}/{n_steps} "
+                      f"loss {loss_v:.4f} ({_hms(time.time() - t_start)} so far)", flush=True)
+        return sum_loss / n_steps, sum_acc / n_steps, skipped
+
+    def fit(self, print_every=50, max_epochs=None):
+        """Train until cfg["epochs"] are done. max_epochs: stop after this many epochs in
+        this call (used by run_in_chunks, which restarts the process between chunks).
+        Returns the reason it stopped: "finished", "chunk", "time" or "ram"."""
         cfg, out = self.cfg, self.cfg["out_dir"]
         n_epochs, n_steps = cfg["epochs"], len(self.train_loader)
         with open(os.path.join(out, "config.json"), "w") as f:
@@ -428,36 +528,47 @@ class Trainer:
                 csv.writer(f).writerow(["epoch", "step", "global_step", "train_loss", "train_acc"])
 
         t_start, epoch_times = time.time(), []
+        # deadline: set by run_in_chunks for the whole Kaggle run; otherwise max_hours from now
+        deadline = cfg.get("deadline") or t_start + cfg["max_hours"] * 3600
+        if self.start_epoch > 0 and os.path.exists(log_path):  # epoch time from the earlier run
+            try:
+                with open(log_path) as f:
+                    last = list(csv.DictReader(f))[-1]
+                epoch_times.append(float(last["epoch_min"]) * 60)
+            except Exception:
+                pass
+        ram_free = []
+        reason, done_here = "finished", 0
         self.model.train()
         for epoch in range(self.start_epoch, n_epochs):
+            if max_epochs and done_here >= max_epochs:
+                reason = "chunk"
+                break
             if epoch_times:  # stop early if the next epoch would not finish in time
-                left = cfg["max_hours"] * 3600 - (time.time() - t_start)
+                left = deadline - time.time()
                 if left < 1.1 * np.mean(epoch_times):
                     print(f"Stopping before epoch {epoch + 1}: not enough time left ({_hms(left)}).")
+                    reason = "time"
                     break
             t_ep = time.time()
             lr = self.opt.param_groups[0]["lr"]
-            sum_loss = sum_acc = 0.0
-            skipped = 0
-            for step, batch in enumerate(self.train_loader):
-                x, y = D.pair_batch(batch, self.device)
-                logits, loss, ok = self.train_step(x, y)
-                skipped += not ok
-                loss_v = loss.item()
-                acc_v = (logits.argmax(1) == y).float().mean().item()
-                sum_loss += loss_v
-                sum_acc += acc_v
-                if step % 20 == 0:
-                    with open(steps_path, "a", newline="") as f:
-                        csv.writer(f).writerow([epoch + 1, step, epoch * n_steps + step,
-                                                round(loss_v, 5), round(acc_v, 4)])
-                if step % print_every == 0:
-                    print(f"epoch {epoch + 1}/{n_epochs} step {step}/{n_steps} "
-                          f"loss {loss_v:.4f} ({_hms(time.time() - t_start)} so far)", flush=True)
+            for attempt in range(4):
+                try:
+                    train_loss, train_acc, skipped = self._train_epoch(
+                        epoch, n_epochs, n_steps, steps_path, print_every, t_start)
+                    val_loss, val_acc, val_auc = self.validate()
+                    break
+                except RuntimeError as e:
+                    # A data-loading worker died (usually memory). Keep the weights learned
+                    # so far, restart the workers (fewer of them) and redo this epoch.
+                    if "DataLoader worker" not in str(e) or attempt == 3:
+                        raise
+                    fewer = max(1, self.cfg["workers"] - 1)
+                    print(f"!! Data-loading workers crashed in epoch {epoch + 1} ({e}). "
+                          f"Restarting the epoch with {fewer} workers.", flush=True)
+                    self._build_loaders(fewer)
+                    self.model.train()
             self.sched.step()
-            train_loss, train_acc = sum_loss / n_steps, sum_acc / n_steps
-
-            val_loss, val_acc, val_auc = self.validate()
             ep_min = (time.time() - t_ep) / 60
             epoch_times.append(ep_min * 60)
             with open(log_path, "a", newline="") as f:
@@ -470,21 +581,111 @@ class Trainer:
                 self.best = dict(auc=val_auc, loss=val_loss, epoch=epoch + 1)
                 self._save(os.path.join(out, "best.pth"), epoch, full=False)
             self._save(os.path.join(out, "last.pth"), epoch, full=True)
+            free_memory()
+            used_gb, free_gb = ram_info()
+            ram_path = os.path.join(out, "ram.csv")
+            new_file = not os.path.exists(ram_path)
+            with open(ram_path, "a", newline="") as f:
+                if new_file:
+                    csv.writer(f).writerow(["epoch", "ram_used_gb", "ram_free_gb"])
+                csv.writer(f).writerow([epoch + 1, round(used_gb, 2), round(free_gb, 2)])
             print(f"== epoch {epoch + 1}/{n_epochs} | train loss {train_loss:.4f} acc {train_acc:.4f} | "
-                  f"val loss {val_loss:.4f} acc {val_acc:.4f} AUC {val_auc:.4f} | {ep_min:.1f} min"
+                  f"val loss {val_loss:.4f} acc {val_acc:.4f} AUC {val_auc:.4f} | {ep_min:.1f} min | "
+                  f"RAM used {used_gb:.1f} GB, free {free_gb:.1f} GB"
                   + (" | new best, saved" if better else ""), flush=True)
+            done_here += 1
+            # Stop safely if the next epoch could run out of RAM (we saw ~2.5 GB lost per epoch).
+            ram_free.append(free_gb)
+            growth = max([a - b for a, b in zip(ram_free, ram_free[1:])] + [0])
+            if free_gb < cfg["min_free_gb"] + 1.5 * growth and epoch + 1 < n_epochs:
+                print(f"Stopping safely: only {free_gb:.1f} GB of RAM left. Everything up to epoch "
+                      f"{epoch + 1} is saved in last.pth.", flush=True)
+                reason = "ram"
+                break
 
-        print(f"Done in {_hms(time.time() - t_start)}. Best val AUC {self.best['auc']:.4f} "
-              f"at epoch {self.best['epoch']}. Files in {out}")
-        return self.best
+        print(f"Stopped ({reason}) after {_hms(time.time() - t_start)}. Best val AUC so far "
+              f"{self.best['auc']:.4f} at epoch {self.best['epoch']}. Files in {out}", flush=True)
+        return reason
+
+
+def _epochs_done(out_dir):
+    """How many epochs are finished, read from log.csv."""
+    try:
+        with open(os.path.join(out_dir, "log.csv")) as f:
+            return max([int(r["epoch"]) for r in csv.DictReader(f)] + [0])
+    except Exception:
+        return 0
+
+
+def run_in_chunks(cfg, chunk_epochs=4, max_failures=3):
+    """Train in a series of fresh processes, chunk_epochs epochs each, continuing from
+    last.pth every time. A new process starts with clean memory, so a slow memory leak
+    (about 2.5 GB per epoch on Kaggle) can never fill up the RAM. If a chunk crashes,
+    the next one continues from the last saved epoch."""
+    import subprocess
+    import sys
+    cfg = dict(cfg)
+    out = cfg["out_dir"]
+    os.makedirs(out, exist_ok=True)
+    cfg.setdefault("deadline", time.time() + cfg["max_hours"] * 3600)
+    target, failures = cfg["epochs"], 0
+    while True:
+        before = _epochs_done(out)
+        own = os.path.join(out, "last.pth")
+        cfg["resume"] = own if os.path.exists(own) else cfg.get("resume")
+        if target is None and cfg["resume"]:  # "auto": keep the old run's number of epochs
+            target = torch.load(cfg["resume"], map_location="cpu", weights_only=False,
+                                mmap=True)["cfg"]["epochs"]
+        if target and before >= target:
+            print(f"All {target} epochs are done.")
+            return "finished"
+        if cfg["deadline"] - time.time() < 20 * 60:
+            print("Less than 20 minutes left: stopping here. Continue later with RESUME.")
+            return "time"
+        cfg_path = os.path.join(out, "chunk_cfg.json")
+        with open(cfg_path, "w") as f:
+            json.dump(cfg, f)
+        print(f"\n>>> Starting a fresh training process for up to {chunk_epochs} epochs "
+              f"(continuing from: {cfg['resume'] or 'nothing, fresh start'})", flush=True)
+        here = os.path.dirname(os.path.abspath(__file__))
+        proc = subprocess.Popen([sys.executable, "-u", os.path.join(here, "train.py"),
+                                 "--cfg", cfg_path, "--chunk", str(chunk_epochs)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                bufsize=1, cwd=here)
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+        code = proc.wait()
+        after = _epochs_done(out)
+        if code != 0:
+            print(f"!! The training process stopped with an error (code {code}).", flush=True)
+        if after <= before:
+            failures += 1
+            if failures >= max_failures:
+                raise RuntimeError("Training made no progress 3 times in a row; see the errors above.")
+        else:
+            failures = 0
+        free_memory()
 
 
 def main():
-    """Command-line use: python train.py [epochs]"""
-    import sys
+    """Command line:
+        python train.py --cfg chunk_cfg.json --chunk 4   (one chunk, used by run_in_chunks)
+        python train.py [epochs]                         (a whole run with default settings)"""
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("epochs", nargs="?", type=int)
+    ap.add_argument("--cfg")
+    ap.add_argument("--chunk", type=int)
+    args = ap.parse_args()
+    if args.cfg:
+        with open(args.cfg) as f:
+            cfg = json.load(f)
+        trainer = Trainer(cfg)
+        trainer.fit(max_epochs=args.chunk)
+        return
     cfg = dict(DEFAULT_CFG)
-    if len(sys.argv) > 1:
-        cfg["epochs"] = int(sys.argv[1])
+    if args.epochs:
+        cfg["epochs"] = args.epochs
     trainer = Trainer(cfg)
     trainer.speed_test(20)
     trainer.fit()

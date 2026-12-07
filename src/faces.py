@@ -51,13 +51,28 @@ def _load_models(landmark_path=None):
         _predictor = dlib.shape_predictor(landmark_path or find_landmark_file())
 
 
-def find_points(rgb):
-    """Return the 81 landmarks (81, 2) of the biggest face in an RGB image, or None."""
+def find_points(rgb, detect_max_side=None):
+    """Return the 81 landmarks (81, 2) of the biggest face in an RGB image, or None.
+
+    detect_max_side: if set (e.g. 960) and the frame is bigger, the face BOX is found on a
+    smaller copy (much faster for 1080p videos such as DFDC). The landmarks are still found
+    on the full-size frame, so the saved crop is the same quality. None = the original
+    pipeline used for AI-Project and Test-Faces.
+    """
     _load_models()
-    faces = _detector(rgb, 1)  # 1 = upsample once, helps find small faces
+    scale = 1.0
+    small = rgb
+    if detect_max_side and max(rgb.shape[:2]) > detect_max_side:
+        scale = detect_max_side / max(rgb.shape[:2])
+        small = cv2.resize(rgb, (round(rgb.shape[1] * scale), round(rgb.shape[0] * scale)),
+                           interpolation=cv2.INTER_AREA)
+    faces = _detector(small, 1)  # 1 = upsample once, helps find small faces
     if len(faces) == 0:
         return None
     face = max(faces, key=lambda f: f.width() * f.height())  # keep the biggest face
+    if scale != 1.0:
+        face = dlib.rectangle(int(face.left() / scale), int(face.top() / scale),
+                              int(face.right() / scale), int(face.bottom() / scale))
     shape = _predictor(rgb, face)
     return np.array([(p.x, p.y) for p in shape.parts()], dtype=np.float32)
 
@@ -77,7 +92,7 @@ def cut_face(rgb, pts, margin=0.5):
     return rgb[y0:y1, x0:x1], pts - [x0, y0]
 
 
-def process_video(video_path, out_dir, n_frames=N_FRAMES):
+def process_video(video_path, out_dir, n_frames=N_FRAMES, detect_max_side=None):
     """Extract faces from one video into out_dir. Returns how many faces were saved."""
     os.makedirs(out_dir, exist_ok=True)
     cap = cv2.VideoCapture(video_path)
@@ -89,7 +104,7 @@ def process_video(video_path, out_dir, n_frames=N_FRAMES):
         if not ok:
             continue
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        pts = find_points(rgb)
+        pts = find_points(rgb, detect_max_side)
         if pts is None:
             continue  # no face in this frame, skip it
         face_img, face_pts = cut_face(rgb, pts)

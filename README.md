@@ -35,7 +35,7 @@ a dataset the model never sees during training. As our instructor asked, we also
    Vision Transformer) trained the same way, and explain the differences in their loss curves;
 2. test how well the detector copes with **compression**, including real WhatsApp-shared videos.
 
-See [HANDOVER.md](HANDOVER.md) for the full history, data details and the to-do list.
+See [HANDOVER.md](HANDOVER.md) for the full history, data details and full project notes.
 
 ## Folder layout
 
@@ -49,15 +49,37 @@ src/
   dataset.py      training / validation / test datasets
   models.py       the 5 backbones (MesoNet from scratch)
   train.py        SBI training loop (SAM, speed test, checkpoints)
-  evaluate.py     frame scores -> video AUC         (to do)
+  evaluate.py     frame scores -> video AUC, 95% intervals, per-method breakdown
+  extra_sets.py   face extraction for extra test sets (WhatsApp, DFDC, c40, ...)
+  fairness.py     per-group AUC with 95% intervals (for datasets with group labels)
 scripts/          small helper scripts (e.g. dataset_breakdown.py)
 results/          small CSVs, loss curves and figures (no data)
-docs/             proposal, dataset breakdown, presentation exports
+docs/             dataset breakdown, evaluation guide, final IEEE report, final slides
 ```
 
 **This repo holds code and documents only.** It never contains videos, face crops, `.npy`
 files, model checkpoints, `lm81.dat`, `download.py` or `kaggle.json`. The `.gitignore`
 blocks these. The dataset licences forbid sharing the data, so keep the repo private.
+
+## Results
+
+Video-level AUC (%) after 30 epochs of SBI training. Celeb-DF is never seen during training.
+
+| Model | Celeb-DF (unseen) | FF++ c23, all 4 methods |
+| --- | --- | --- |
+| **EfficientNet-B4** | **89.81** | **87.88** |
+| ViT-B/16 | 83.50 | 76.22 |
+| Xception | 80.48 | 87.40 |
+| ResNet-50 | 69.49 | 78.21 |
+| MesoNet | 69.40 | 65.77 |
+| SBI paper (EfficientNet-B4, 100 epochs) | 93.18 | 99.64 (raw videos) |
+
+- EfficientNet-B4 came within 3.4 points of the paper on Celeb-DF.
+- Rewriting our blending code to follow the paper's code raised Celeb-DF AUC from 73.7 to 89.3.
+- No voting ensemble beat EfficientNet-B4 alone (best: top-3 mean, 89.53).
+- After sending 60 Celeb-DF videos through WhatsApp, EfficientNet-B4's AUC went from 93.0 to 91.4.
+
+The full write-up is the final report in `docs/` (IEEE format).
 
 ## How to run it on Kaggle
 

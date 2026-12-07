@@ -294,7 +294,7 @@ This is a **simplified re-implementation**. Compare it with the official SBI cod
 | Progress presentation | ✅ Drafted |
 | Training pipeline (dataset loader, model, loop, checkpoints) | ✅ Written: `src/dataset.py`, `src/models.py`, `src/train.py`, `notebooks/04_sbi_train.ipynb` (tested on dummy data, not yet run on Kaggle) |
 | EfficientNet-B4 SBI training + Celeb-DF evaluation | ⬜ **Next**: import `04_sbi_train.ipynb` into Kaggle as `SBI-Train`, run the speed test, then commit |
-| Evaluation script (frame → video AUC; per method; per dataset) | ⬜ |
+| Evaluation script (frame → video AUC; per method; per dataset) | ✅ Written: `src/evaluate.py`, `notebooks/05_sbi_evaluate.ipynb` (SBI-Eval) + `src/extra_sets.py`, `notebooks/06_extra_faces.ipynb` (Extra-Faces: DFDC sample, FakeAVCeleb, KoDF, DF-Platter, c40, WhatsApp). Tested on dummy data; see `docs/EVALUATION_GUIDE.md` |
 | Other backbones: XceptionNet, ResNet-50, MesoNet, ViT | ⬜ |
 | Loss-curve comparison + rationale | ⬜ |
 | FF++ c40 test videos (download, extract faces) | ⬜ |
@@ -328,6 +328,9 @@ This is a **simplified re-implementation**. Compare it with the official SBI cod
 7. Run as a committed version so the students can close the browser.
 
 ### 10.2 Evaluation script
+
+> **Status (27 Nov 2026):** built. `notebooks/05_sbi_evaluate.ipynb` (Kaggle name SBI-Eval) takes any training notebook's output (`<model folder>/best.pth`), scores 32 faces per video, and writes `results_table.csv`, `results_summary.png`, `video_scores.csv`, failure-analysis tables by quality / method / ethnicity / gender / skin tone, and the worst mistakes. Extra test sets come from `notebooks/06_extra_faces.ipynb` (CPU). Step-by-step: `docs/EVALUATION_GUIDE.md`.
+
 - For each test video folder (FF++ test originals from AI-Project + FF++ fakes + Celeb-DF from Test-Faces), crop and resize the faces the same way as training (no blending) and get P(fake) per frame.
 - Average over the frames, giving one video score.
 - Report video-level AUC for: FF++ per method (each of the 4 fake methods against the 140 real test videos), FF++ overall, and **Celeb-DF** (518 videos). Also give accuracy at 0.5 and AP if useful.
